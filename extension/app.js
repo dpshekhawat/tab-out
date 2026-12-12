@@ -40,13 +40,14 @@ async function fetchOpenTabs() {
 
     const tabs = await chrome.tabs.query({});
     openTabs = tabs.map(t => ({
-      id:       t.id,
-      url:      t.url,
-      title:    t.title,
-      windowId: t.windowId,
-      active:   t.active,
+      id:           t.id,
+      url:          t.url,
+      title:        t.title,
+      windowId:     t.windowId,
+      active:       t.active,
+      lastAccessed: t.lastAccessed,
       // Flag Tab Out's own pages so we can detect duplicate new tabs
-      isTabOut: t.url === newtabUrl || t.url === 'chrome://newtab/',
+      isTabOut:     t.url === newtabUrl || t.url === 'chrome://newtab/',
     }));
   } catch {
     // chrome.tabs API unavailable (shouldn't happen in an extension page)
@@ -281,6 +282,125 @@ async function dismissSavedTab(id) {
     tab.dismissed = true;
     await chrome.storage.local.set({ deferred });
   }
+}
+
+
+/* ----------------------------------------------------------------
+   THEME — Dark by default, optional Light toggle
+   ---------------------------------------------------------------- */
+
+const THEME_STORAGE_KEY = 'tab-out-theme';
+let themeRevision = 0;
+
+function normalizeTheme(value) {
+  return value === 'light' ? 'light' : 'dark';
+}
+
+function persistThemeLocal(theme) {
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, normalizeTheme(theme));
+  } catch {
+    // Ignore storage access errors in restricted contexts
+  }
+}
+
+function readThemeLocal() {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * applyTheme(theme)
+ *
+ * Applies 'dark' (default, no data-theme attribute) or 'light'
+ * (data-theme="light") to <html> and updates the header toggle button state.
+ */
+function applyTheme(theme) {
+  const normalized = normalizeTheme(theme);
+  if (normalized === 'light') {
+    document.documentElement.dataset.theme = 'light';
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+
+  const toggleBtn = document.getElementById('themeToggle');
+  if (toggleBtn) {
+    const isLight = normalized === 'light';
+    const label = isLight ? 'Switch to dark mode' : 'Switch to light mode';
+    toggleBtn.setAttribute('aria-label', label);
+    toggleBtn.setAttribute('title', label);
+    toggleBtn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
+  }
+
+  return normalized;
+}
+
+/**
+ * initTheme()
+ *
+ * Reconciles synchronous pre-paint localStorage state with chrome.storage.local
+ * and syncs the header toggle button attributes.
+ */
+async function initTheme() {
+  const startRevision = themeRevision;
+  const localRaw = readThemeLocal();
+  let chromeRaw;
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      const stored = await chrome.storage.local.get('theme');
+      chromeRaw = stored?.theme;
+    }
+  } catch {
+    // Fall back to localStorage / default dark
+  }
+
+  // Ignore stale async result if the user toggled or storage changed mid-flight
+  if (themeRevision !== startRevision) {
+    return normalizeTheme(document.documentElement.dataset.theme);
+  }
+
+  const resolved = (chromeRaw === 'light' || chromeRaw === 'dark')
+    ? chromeRaw
+    : normalizeTheme(localRaw);
+
+  const applied = applyTheme(resolved);
+  persistThemeLocal(applied);
+  return applied;
+}
+
+/**
+ * toggleTheme()
+ *
+ * Switches between dark and light themes and persists to both storages.
+ */
+async function toggleTheme() {
+  themeRevision++;
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  applyTheme(next);
+  persistThemeLocal(next);
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+      await chrome.storage.local.set({ theme: next });
+    }
+  } catch {
+    // localStorage still retains the preference
+  }
+
+  return next;
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.theme) return;
+    themeRevision++;
+    const applied = applyTheme(changes.theme.newValue);
+    persistThemeLocal(applied);
+  });
 }
 
 
@@ -753,24 +873,96 @@ function checkTabOutDupes() {
 }
 
 
+/**
+ * formatTabAge(lastAccessed, now)
+ *
+ * Formats a Chrome tab's lastAccessed timestamp (ms since epoch) into a
+ * compact inactivity badge with a 3-tier freshness class and full tooltip.
+ * Returns null when lastAccessed is missing or invalid.
+ */
+function formatTabAge(lastAccessed, now = Date.now()) {
+  if (typeof lastAccessed !== 'number' || !Number.isFinite(lastAccessed) || lastAccessed <= 0) {
+    return null;
+  }
+
+  const diffMs = Math.max(0, now - lastAccessed);
+  const MIN = 60_000;
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+
+  if (diffMs < MIN) {
+    return { label: 'now', tier: 'recent', tooltip: 'Last viewed just now' };
+  }
+  if (diffMs < HOUR) {
+    const mins = Math.floor(diffMs / MIN);
+    return {
+      label: `${mins}m`,
+      tier: 'recent',
+      tooltip: `Last viewed ${mins} min${mins !== 1 ? 's' : ''} ago`,
+    };
+  }
+  if (diffMs < DAY) {
+    const hrs = Math.floor(diffMs / HOUR);
+    return {
+      label: `${hrs}h`,
+      tier: 'recent',
+      tooltip: `Last viewed ${hrs} hr${hrs !== 1 ? 's' : ''} ago`,
+    };
+  }
+
+  const days = Math.floor(diffMs / DAY);
+  if (days < 7) {
+    return {
+      label: `${days}d`,
+      tier: days >= 3 ? 'cooling' : 'recent',
+      tooltip: `Last viewed ${days} day${days !== 1 ? 's' : ''} ago`,
+    };
+  }
+  if (days < 30) {
+    const weeks = Math.floor(days / 7);
+    return {
+      label: `${weeks}w`,
+      tier: 'stale',
+      tooltip: `Last viewed ${days} days ago`,
+    };
+  }
+
+  const months = Math.floor(days / 30);
+  return {
+    label: `${months}mo`,
+    tier: 'stale',
+    tooltip: `Last viewed ${days} days ago`,
+  };
+}
+
 /* ----------------------------------------------------------------
    OVERFLOW CHIPS ("+N more" expand button in domain cards)
    ---------------------------------------------------------------- */
 
-function buildOverflowChips(hiddenTabs, urlCounts = {}) {
-  const hiddenChips = hiddenTabs.map(tab => {
-    const label    = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), '');
-    const count    = urlCounts[tab.url] || 1;
-    const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-    const chipClass = count > 1 ? ' chip-has-dupes' : '';
-    const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-    const safeTitle = label.replace(/"/g, '&quot;');
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-    return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
+function renderPageChip(tab, urlCounts = {}, domainForClean = '') {
+  let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), domainForClean);
+  // For localhost tabs, prepend port number so you can tell projects apart
+  try {
+    const parsed = new URL(tab.url);
+    if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
+  } catch {}
+  const count     = urlCounts[tab.url] || 1;
+  const dupeTag   = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
+  const chipClass = count > 1 ? ' chip-has-dupes' : '';
+  const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
+  const safeTitle = label.replace(/"/g, '&quot;');
+  let domain = '';
+  try { domain = new URL(tab.url).hostname; } catch {}
+  const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
+  const age = formatTabAge(tab.lastAccessed);
+  const ageBadge = age
+    ? `<span class="chip-age${age.tier !== 'recent' ? ' ' + age.tier : ''}" title="${age.tooltip}">${age.label}</span>`
+    : '';
+
+  return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
       ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
       <span class="chip-text">${label}</span>${dupeTag}
+      ${ageBadge}
       <div class="chip-actions">
         <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
           <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
@@ -780,7 +972,10 @@ function buildOverflowChips(hiddenTabs, urlCounts = {}) {
         </button>
       </div>
     </div>`;
-  }).join('');
+}
+
+function buildOverflowChips(hiddenTabs, urlCounts = {}, domainForClean = '') {
+  const hiddenChips = hiddenTabs.map(tab => renderPageChip(tab, urlCounts, domainForClean)).join('');
 
   return `
     <div class="page-chips-overflow" style="display:none">${hiddenChips}</div>
@@ -824,44 +1019,29 @@ function renderDomainCard(group) {
       </span>`
     : '';
 
-  // Deduplicate for display: show each URL once, with (Nx) badge if duped
-  const seen = new Set();
-  const uniqueTabs = [];
+  // Deduplicate for display: show each URL once, keeping the freshest lastAccessed
+  const seen = new Map();
   for (const tab of tabs) {
-    if (!seen.has(tab.url)) { seen.add(tab.url); uniqueTabs.push(tab); }
+    const existing = seen.get(tab.url);
+    if (!existing) {
+      seen.set(tab.url, { ...tab });
+    } else if (
+      typeof tab.lastAccessed === 'number' &&
+      Number.isFinite(tab.lastAccessed) &&
+      (!(typeof existing.lastAccessed === 'number' && Number.isFinite(existing.lastAccessed)) ||
+        tab.lastAccessed > existing.lastAccessed)
+    ) {
+      existing.lastAccessed = tab.lastAccessed;
+    }
   }
+  const uniqueTabs = Array.from(seen.values());
 
   const visibleTabs = uniqueTabs.slice(0, 8);
   const extraCount  = uniqueTabs.length - visibleTabs.length;
 
-  const pageChips = visibleTabs.map(tab => {
-    let label = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), group.domain);
-    // For localhost tabs, prepend port number so you can tell projects apart
-    try {
-      const parsed = new URL(tab.url);
-      if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
-    } catch {}
-    const count    = urlCounts[tab.url];
-    const dupeTag  = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-    const chipClass = count > 1 ? ' chip-has-dupes' : '';
-    const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-    const safeTitle = label.replace(/"/g, '&quot;');
-    let domain = '';
-    try { domain = new URL(tab.url).hostname; } catch {}
-    const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-    return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}">
-      ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
-      <span class="chip-text">${label}</span>${dupeTag}
-      <div class="chip-actions">
-        <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
-        </button>
-        <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-          <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-        </button>
-      </div>
-    </div>`;
-  }).join('') + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts) : '');
+  const pageChips = visibleTabs
+    .map(tab => renderPageChip(tab, urlCounts, group.domain))
+    .join('') + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts, group.domain) : '');
 
   let actionsHtml = `
     <button class="action-btn close-tabs" data-action="close-domain-tabs" data-domain-id="${stableId}">
@@ -1188,6 +1368,12 @@ document.addEventListener('click', async (e) => {
 
   const action = actionEl.dataset.action;
 
+  // ---- Toggle dark / light theme ----
+  if (action === 'toggle-theme') {
+    await toggleTheme();
+    return;
+  }
+
   // ---- Close duplicate Tab Out tabs ----
   if (action === 'close-tabout-dupes') {
     await closeTabOutDupes();
@@ -1479,4 +1665,5 @@ document.addEventListener('input', async (e) => {
 /* ----------------------------------------------------------------
    INITIALIZE
    ---------------------------------------------------------------- */
+initTheme();
 renderDashboard();
